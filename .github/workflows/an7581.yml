@@ -12,6 +12,15 @@ on:
         required: true
         default: true
         type: boolean
+      iptv:
+        description: luci-app-iptv (keep = 沿用配置文件原值)
+        required: true
+        default: keep
+        type: choice
+        options:
+          - keep
+          - enable
+          - disable
   schedule:
     # 每天北京时间 01:00 触发。GitHub Actions 的 cron 用 UTC，01:00 CST(UTC+8) = 前一天 17:00 UTC
     - cron: '0 17 * * *'
@@ -230,6 +239,16 @@ jobs:
           restore-keys: |
             ponwrt-dl-${{ matrix.target }}-
 
+      # 缓存 toolchain，让后续的编译跳过交叉工具链的重复构建。
+      # ccache 本身不开（config 里 CONFIG_CCACHE 是 not set），只缓存 staging_dir。
+      - name: Cache toolchain
+        uses: klever1988/cachewrtbuild@main
+        with:
+          ccache: 'false'
+          clean: 'false'
+          mixkey: ${{ matrix.target }}
+          prefix: ''
+
       - name: Install feeds
         run: |
           ./scripts/feeds update -a
@@ -249,6 +268,7 @@ jobs:
         env:
           BUILD_VERSION: ${{ needs.prepare.outputs.tag }}
           UPSTREAM_SHORT: ${{ needs.sync.outputs.upstream_short }}
+          IPTV_MODE: ${{ inputs.iptv || 'keep' }}
         run: |
           set -euo pipefail
 
@@ -283,8 +303,39 @@ jobs:
               'CONFIG_VERSION_CODE_FILENAMES=n'
           } > .config
 
+          # IPTV 开关：keep 沿用配置文件原值；enable/disable 显式覆盖。
+          # 只动 CONFIG_PACKAGE_* 行，CONFIG_MODULE_DEFAULT_* 是 feeds 默认值，不碰。
+          case "$IPTV_MODE" in
+            enable)
+              sed -i -e '/^CONFIG_PACKAGE_luci-app-iptv=/d' \
+                     -e '/^# CONFIG_PACKAGE_luci-app-iptv is not set$/d' \
+                     -e '/^CONFIG_PACKAGE_luci-i18n-iptv-zh-cn=/d' \
+                     -e '/^# CONFIG_PACKAGE_luci-i18n-iptv-zh-cn is not set$/d' .config
+              printf '%s\n' \
+                'CONFIG_PACKAGE_luci-app-iptv=y' \
+                'CONFIG_PACKAGE_luci-i18n-iptv-zh-cn=y' >> .config
+              echo "IPTV: enabled"
+              ;;
+            disable)
+              sed -i -e '/^CONFIG_PACKAGE_luci-app-iptv=/d' \
+                     -e '/^# CONFIG_PACKAGE_luci-app-iptv is not set$/d' \
+                     -e '/^CONFIG_PACKAGE_luci-i18n-iptv-zh-cn=/d' \
+                     -e '/^# CONFIG_PACKAGE_luci-i18n-iptv-zh-cn is not set$/d' .config
+              printf '%s\n' \
+                '# CONFIG_PACKAGE_luci-app-iptv is not set' \
+                '# CONFIG_PACKAGE_luci-i18n-iptv-zh-cn is not set' >> .config
+              echo "IPTV: disabled"
+              ;;
+            *)
+              echo "IPTV: keep (沿用配置文件原值)"
+              ;;
+          esac
+
           make defconfig
 
+          echo "===== defconfig 后 IPTV 状态 ====="
+          grep -E '^CONFIG_PACKAGE_luci-(app-iptv|i18n-iptv-zh-cn)' .config || echo "  (两项均未启用)"
+          echo
           echo "===== defconfig 后 .config 中的相关项 ====="
           grep -E 'IMAGEOPT|VERSION' .config | sort || true
           echo
@@ -317,7 +368,19 @@ jobs:
         run: make download -j"$(nproc)"
 
       - name: Build ${{ matrix.target }}
-        run: make -j"$(nproc)"
+        run: |
+          # 并行编译偶发竞态失败时，退化为单线程详细模式重试并留下日志。
+          # Actions 默认 shell 带 -e -o pipefail，先临时关掉 -e 才能接住失败码。
+          set +e
+          make -j"$(nproc)" 2>&1 | tee build.log
+          rc=$?
+          if [ "$rc" -ne 0 ]; then
+            echo "::warning::并行编译失败（rc=$rc），改用单线程详细模式重试"
+            make -j1 V=s 2>&1 | tee -a build.log
+            rc=$?
+          fi
+          set -e
+          exit "$rc"
 
       # 编译完就核对一次产物里的版本串，避免刷完才发现还是 SNAPSHOT
       - name: Verify embedded version
@@ -366,11 +429,16 @@ jobs:
             exit 1
           fi
 
+          # 把本次实际生效的完整配置随 release 发布，便于复现/对比
+          cp .config "release/${PREFIX}-build.config"
+
       - name: Upload ${{ matrix.target }}
         uses: actions/upload-artifact@v4
         with:
           name: ponwrt-${{ matrix.target }}
-          path: release/*.itb
+          path: |
+            release/*.itb
+            release/*.config
           if-no-files-found: error
           retention-days: 7
 
@@ -381,6 +449,7 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      actions: write   # Cleanup old releases and runs 需要删 workflow 运行记录
 
     steps:
       - name: Download firmware images
@@ -412,6 +481,7 @@ jobs:
           args=(
             "$RELEASE_TAG"
             release/*.itb
+            release/*.config
             release/sha256sums
             --repo "$GITHUB_REPOSITORY"
             --target "$BUILD_SHA"
@@ -452,3 +522,16 @@ jobs:
           } > /tmp/newbody.md
           gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
             --notes-file /tmp/newbody.md
+
+      # 保留最近 10 个 release（含 tag），清理 10 天前的 workflow 运行记录，
+      # 避免仓库发布历史无限膨胀。失败不影响本次发布。
+      - name: Cleanup old releases and runs
+        continue-on-error: true
+        uses: ophub/delete-releases-workflows@main
+        with:
+          delete_releases: true
+          releases_keep_latest: 10
+          delete_tags: true
+          delete_workflows: true
+          workflows_keep_day: 10
+          gh_token: ${{ github.token }}
