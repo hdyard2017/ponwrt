@@ -204,11 +204,20 @@ jobs:
 
     steps:
       # 关键：编译 sync 产出的合并后提交，而不是触发时的工作流版本
+      #
+      # ⚠️ fetch-depth 必须是 0（或至少在缓存步骤前 git fetch --unshallow）：
+      #    klever1988/cachewrtbuild 的缓存键取自
+      #      git log --pretty=tformat:"%h" -n1 tools toolchain
+      #    浅克隆只有 1 个提交、无法沿路径回溯，这条命令会直接返回 HEAD 短哈希。
+      #    上游几乎每天都有提交 ⇒ HEAD 天天变 ⇒ key 天天变 ⇒ 工具链缓存必 miss，
+      #    每次都要重新编译 toolchain（实测约 33 分钟）。
+      #    拉完整历史后，key 才会固定在「最后一次真正改动 tools/toolchain 的提交」，
+      #    日常只改 configs/ 或打版本 tag 时都能稳定命中缓存。
       - name: Checkout merged source
         uses: actions/checkout@v6
         with:
           ref: ${{ needs.sync.outputs.sha }}
-          fetch-depth: 1
+          fetch-depth: 0
 
       - name: Free build space
         run: |
