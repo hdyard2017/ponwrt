@@ -25,6 +25,14 @@ on:
     # 每天北京时间 01:00 触发。GitHub Actions 的 cron 用 UTC，01:00 CST(UTC+8) = 前一天 17:00 UTC
     - cron: '0 17 * * *'
 
+# ⚠️ 本仓库是从 pbs05/ponwrt fork 出来的。fork 仓库的 GITHUB_TOKEN 默认是只读的，
+#    job 里写 permissions: contents: write 也会被降级 ⇒ gh release create 报
+#    "Resource not accessible by integration" / 403。
+# 两条路任选其一（推荐 1，改完不用动 workflow）：
+#   1) 仓库 Settings → Actions → General → Workflow permissions 选 "Read and write permissions"
+#      + 勾选 "Allow GitHub Actions to create and approve pull requests"
+#   2) 建一个 classic PAT（勾 repo + workflow）存为 Secrets → PAT，下面所有写操作会自动用它
+# 下面所有写操作统一用 `${{ secrets.PAT || github.token }}`，两种方式都兼容。
 permissions:
   contents: read
 
@@ -47,7 +55,7 @@ jobs:
       - name: Resolve release tag
         id: resolve
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.PAT || github.token }}
           EVENT_NAME: ${{ github.event_name }}
           INPUT_TAG: ${{ inputs.tag }}
           INPUT_PRERELEASE: ${{ inputs.prerelease }}
@@ -81,6 +89,13 @@ jobs:
               echo "::error::tag '$TAG' 已存在，请换一个没用过的 tag（想用同名重发请先删掉旧 release）"
               exit 1
             fi
+          fi
+
+          # 提前预警：本仓库是 fork，GITHUB_TOKEN 默认只读；别等 6 小时编译完才发现 403
+          CAN_PUSH="$(gh api "repos/$GITHUB_REPOSITORY" --jq '.permissions.push // false' 2>/dev/null || echo false)"
+          if [ "$CAN_PUSH" != "true" ]; then
+            echo "::warning::当前 token 没有仓库写权限（push=false），release/sync 可能 403。"
+            echo "::warning::修复二选一：仓库 Settings → Actions → General → Workflow permissions 选 Read and write；或新建 Secrets → PAT（classic，勾 repo + workflow）。"
           fi
 
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
@@ -117,6 +132,8 @@ jobs:
           ref: master
           # merge 需要共同祖先，必须拉完整历史（默认 fetch-depth: 1 会失败）
           fetch-depth: 0
+          # fork 仓库的 GITHUB_TOKEN 默认只读；有 PAT 时用 PAT，保证能推回 fork
+          token: ${{ secrets.PAT || github.token }}
 
       - name: Merge upstream pbs05/ponwrt:master
         id: sync
@@ -378,18 +395,46 @@ jobs:
 
       - name: Build ${{ matrix.target }}
         run: |
-          # 并行编译偶发竞态失败时，退化为单线程详细模式重试并留下日志。
-          # Actions 默认 shell 带 -e -o pipefail，先临时关掉 -e 才能接住失败码。
+          # 🔴 2026-12-04 血案：`rc=$?` 拿到的是 tee 的退出码（永远是 0），
+          #    make 的失败被吞掉 ⇒ V=s 重试从未执行 ⇒ 0 个 .itb 却一路走到
+          #    Collect 步骤才报错，白等 6 小时。
+          #    bash 管道中第一个命令的退出码必须取 PIPESTATUS[0]，且紧跟管道捕获。
           set +e
+          echo "===== 编译前磁盘空间 ====="
+          df -h . | tail -1
           make -j"$(nproc)" 2>&1 | tee build.log
-          rc=$?
+          rc=${PIPESTATUS[0]}
           if [ "$rc" -ne 0 ]; then
-            echo "::warning::并行编译失败（rc=$rc），改用单线程详细模式重试"
+            echo "::warning::并行编译失败（make rc=$rc），改用单线程详细模式重试（V=s 会打印真实报错）"
+
+            # 2026-12-04 的失败只有一行「ERROR: package/base-files failed to build」，
+            # 没有任何命令细节。先从日志里揪出失败包，单独 V=s 重编一次，
+            # 这样即使随后全量重试成功，也能在日志里看到真正的命令报错。
+            FAILED_PKG="$(grep -oE 'ERROR: package/[^ ]+ failed to build' build.log \
+                          | head -1 | sed -E 's#^ERROR: (package/[^ ]+) failed to build$#\1#')"
+            if [ -n "$FAILED_PKG" ]; then
+              echo "===== 单独诊断失败包 $FAILED_PKG（V=s） ====="
+              make -j1 V=s "${FAILED_PKG}/compile" 2>&1 | tee -a build.log || true
+              echo "===== 单独诊断结束，开始全量单线程重试 ====="
+            fi
+
             make -j1 V=s 2>&1 | tee -a build.log
-            rc=$?
+            rc=${PIPESTATUS[0]}
           fi
           set -e
           exit "$rc"
+
+      # 编译失败时把详细日志留下来，避免下次只能看到「ERROR: package/xxx failed to build」
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ponwrt-build-log-${{ matrix.target }}
+          path: |
+            build.log
+            logs/
+          if-no-files-found: warn
+          retention-days: 7
 
       # 编译完就核对一次产物里的版本串，避免刷完才发现还是 SNAPSHOT
       - name: Verify embedded version
@@ -480,7 +525,7 @@ jobs:
 
       - name: Create GitHub release
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.PAT || github.token }}
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
           PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
           # tag 指向合并后的提交（已推回 fork，一定真实存在）
@@ -500,13 +545,18 @@ jobs:
           if [ "$PRERELEASE" = true ]; then
             args+=(--prerelease)
           fi
-          gh release create "${args[@]}"
+          if ! gh release create "${args[@]}"; then
+            echo "::error::创建 release 失败。403/Resource not accessible by integration = token 没有仓库写权限。"
+            echo "::error::请到仓库 Settings → Actions → General → Workflow permissions 选 Read and write；"
+            echo "::error::或新建 Secrets → PAT（classic PAT，勾 repo + workflow），本工作流会自动优先使用它。"
+            exit 1
+          fi
 
       # 溯源信息只能追加（gh 不允许 --generate-notes 与 --notes 同时用）
       - name: Append build provenance to release notes
         continue-on-error: true
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.PAT || github.token }}
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
           UPSTREAM_SHORT: ${{ needs.sync.outputs.upstream_short }}
           UPSTREAM_DATE: ${{ needs.sync.outputs.upstream_date }}
@@ -543,4 +593,4 @@ jobs:
           delete_tags: true
           delete_workflows: true
           workflows_keep_day: 10
-          gh_token: ${{ github.token }}
+          gh_token: ${{ secrets.PAT || github.token }}
