@@ -91,12 +91,9 @@ jobs:
             fi
           fi
 
-          # 提前预警：本仓库是 fork，GITHUB_TOKEN 默认只读；别等 6 小时编译完才发现 403
-          CAN_PUSH="$(gh api "repos/$GITHUB_REPOSITORY" --jq '.permissions.push // false' 2>/dev/null || echo false)"
-          if [ "$CAN_PUSH" != "true" ]; then
-            echo "::warning::当前 token 没有仓库写权限（push=false），release/sync 可能 403。"
-            echo "::warning::修复二选一：仓库 Settings → Actions → General → Workflow permissions 选 Read and write；或新建 Secrets → PAT（classic，勾 repo + workflow）。"
-          fi
+          # ⚠️ 不要用 gh api repos/... --jq .permissions.push 做预检：
+          #   fork 仓库里 GITHUB_TOKEN 的这个字段恒为 false，但实际 gh release create
+          #   是成功的（2026-12-05 实测），会误报。真正的失败提示放在 release job。
 
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
