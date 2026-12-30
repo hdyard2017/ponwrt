@@ -1,10 +1,10 @@
-name: Release PonWrt (an7581 only)
+name: Build PonWrt (an7581)
 
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag (e.g. 20261001). Leave empty to auto-generate from date.
+        description: Release tag (e.g. 20261230). Leave empty to auto-generate from date.
         required: false
         type: string
       prerelease:
@@ -22,221 +22,63 @@ on:
           - enable
           - disable
   schedule:
-    # 每天北京时间 01:00 触发。GitHub Actions 的 cron 用 UTC，01:00 CST(UTC+8) = 前一天 17:00 UTC
-    - cron: '0 17 * * *'
+    - cron: '17 18 * * *'   # UTC 18:17 = 北京 02:17，非整点错峰避开 GitHub 调度高峰
 
-# ⚠️ 本仓库是从 pbs05/ponwrt fork 出来的。fork 仓库的 GITHUB_TOKEN 默认是只读的，
-#    job 里写 permissions: contents: write 也会被降级 ⇒ gh release create 报
-#    "Resource not accessible by integration" / 403。
-# 两条路任选其一（推荐 1，改完不用动 workflow）：
-#   1) 仓库 Settings → Actions → General → Workflow permissions 选 "Read and write permissions"
-#      + 勾选 "Allow GitHub Actions to create and approve pull requests"
-#   2) 建一个 classic PAT（勾 repo + workflow）存为 Secrets → PAT，下面所有写操作会自动用它
-# 下面所有写操作统一用 `${{ secrets.PAT || github.token }}`，两种方式都兼容。
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
-  group: release-${{ inputs.tag || 'scheduled' }}
+  group: build-ponwrt
   cancel-in-progress: false
 
 jobs:
-  prepare:
-    name: Resolve release tag
+  check:
+    name: Check upstream new commits
     runs-on: ubuntu-24.04
-    permissions:
-      contents: read
     outputs:
-      tag: ${{ steps.resolve.outputs.tag }}
-      prerelease: ${{ steps.resolve.outputs.prerelease }}
-      skip: ${{ steps.resolve.outputs.skip }}
-
+      build: ${{ steps.decide.outputs.build }}
     steps:
-      - name: Resolve release tag
-        id: resolve
+      - name: Decide whether to build
+        id: decide
         env:
-          GH_TOKEN: ${{ secrets.PAT || github.token }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EVENT_NAME: ${{ github.event_name }}
-          INPUT_TAG: ${{ inputs.tag }}
-          INPUT_PRERELEASE: ${{ inputs.prerelease }}
         run: |
-          set -euo pipefail
-
-          # 定时触发（或手动未填 tag）时，用当天日期当版本号，例：20261001
-          if [ "$EVENT_NAME" = "schedule" ] || [ -z "$INPUT_TAG" ]; then
-            TAG="$(TZ=Asia/Shanghai date +'%Y%m%d')"
+          if [ "$EVENT_NAME" != "schedule" ]; then
+            echo "手动触发，直接编译"
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          REMOTE=$(gh api repos/pbs05/ponwrt/commits/master --jq '.sha[0:7]')
+          LAST_BODY=$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq '.body // ""')
+          PREV=$(printf '%s\n' "$LAST_BODY" | sed -n 's/^- Source: `pbs05\/ponwrt@master` (`\([0-9a-f]*\)`).*/\1/p' | head -1)
+          echo "upstream=${REMOTE} latest_release=${PREV}"
+          if [ -n "$PREV" ] && [ "$REMOTE" = "$PREV" ]; then
+            echo "上游无新提交，跳过编译"
+            echo "build=false" >> "$GITHUB_OUTPUT"
           else
-            TAG="$INPUT_TAG"
+            echo "build=true" >> "$GITHUB_OUTPUT"
           fi
-
-          # 定时构建固定发 prerelease，手动构建沿用输入值
-          if [ "$EVENT_NAME" = "schedule" ]; then
-            PRERELEASE="true"
-          else
-            PRERELEASE="${INPUT_PRERELEASE:-true}"
-          fi
-
-          # 该 tag 已存在时：
-          #   定时构建 → 跳过，避免重复编译
-          #   手动构建 → 立刻失败，否则要等 6 小时编译完才在 gh release create 报“已存在”
-          SKIP="false"
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "::warning::Release $TAG already exists"
-            if [ "$EVENT_NAME" = "schedule" ]; then
-              echo "Scheduled run: $TAG already released, skipping build"
-              SKIP="true"
-            else
-              echo "::error::tag '$TAG' 已存在，请换一个没用过的 tag（想用同名重发请先删掉旧 release）"
-              exit 1
-            fi
-          fi
-
-          # ⚠️ 不要用 gh api repos/... --jq .permissions.push 做预检：
-          #   fork 仓库里 GITHUB_TOKEN 的这个字段恒为 false，但实际 gh release create
-          #   是成功的（2026-12-05 实测），会误报。真正的失败提示放在 release job。
-
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
-          echo "skip=$SKIP" >> "$GITHUB_OUTPUT"
-          echo "Resolved: tag=$TAG prerelease=$PRERELEASE skip=$SKIP"
-
-  # ---------------------------------------------------------------------------
-  # 编译前先把上游 pbs05/ponwrt:master 的最新提交合并进来，并把结果推回本仓库，
-  # 保证「编译的代码」「release tag 指向的 commit」「fork 的 master」三者一致。
-  # ---------------------------------------------------------------------------
-  sync:
-    name: Sync upstream
-    needs: prepare
-    if: needs.prepare.outputs.skip != 'true'
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    # 同步动作串行化，避免两次运行同时推 fork 造成 non-fast-forward
-    concurrency:
-      group: ponwrt-upstream-sync
-      cancel-in-progress: false
-    outputs:
-      sha: ${{ steps.push.outputs.sha || steps.sync.outputs.sha }}
-      upstream_sha: ${{ steps.sync.outputs.upstream_sha }}
-      upstream_short: ${{ steps.sync.outputs.upstream_short }}
-      upstream_date: ${{ steps.sync.outputs.upstream_date }}
-      updated: ${{ steps.sync.outputs.updated }}
-
-    steps:
-      - name: Checkout fork
-        uses: actions/checkout@v6
-        with:
-          ref: master
-          # merge 需要共同祖先，必须拉完整历史（默认 fetch-depth: 1 会失败）
-          fetch-depth: 0
-          # fork 仓库的 GITHUB_TOKEN 默认只读；有 PAT 时用 PAT，保证能推回 fork
-          token: ${{ secrets.PAT || github.token }}
-
-      - name: Merge upstream pbs05/ponwrt:master
-        id: sync
-        env:
-          UPSTREAM_REPO: pbs05/ponwrt
-        run: |
-          set -euo pipefail
-
-          git config user.name  "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout -B master
-
-          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git" 2>/dev/null || true
-          git fetch --no-tags upstream master
-
-          UPSTREAM_SHA="$(git rev-parse upstream/master)"
-          UPSTREAM_SHORT="$(git rev-parse --short=7 upstream/master)"
-          UPSTREAM_DATE="$(git log -1 --format=%cI upstream/master)"
-
-          # 已经是上游的祖先 => 无需合并，直接编译当前 master
-          if git merge-base --is-ancestor "$UPSTREAM_SHA" HEAD; then
-            echo "✅ 本地 master 已包含上游最新提交 ${UPSTREAM_SHORT}"
-            UPDATED="false"
-          else
-            echo "⬆️  上游有新提交 ${UPSTREAM_SHORT}，开始合并"
-            git --no-pager log --oneline --max-count=15 "HEAD..${UPSTREAM_SHA}" || true
-            if ! git merge --no-edit "$UPSTREAM_SHA"; then
-              echo "::error::与上游合并发生冲突，需要人工介入。冲突文件如下："
-              git diff --name-only --diff-filter=U || true
-              git merge --abort || true
-              exit 1
-            fi
-            UPDATED="true"
-          fi
-
-          echo "updated=$UPDATED" >> "$GITHUB_OUTPUT"
-          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          echo "upstream_sha=$UPSTREAM_SHA" >> "$GITHUB_OUTPUT"
-          echo "upstream_short=$UPSTREAM_SHORT" >> "$GITHUB_OUTPUT"
-          echo "upstream_date=$UPSTREAM_DATE" >> "$GITHUB_OUTPUT"
-
-          {
-            echo "### 上游同步（\`${UPSTREAM_REPO}\`）"
-            echo ""
-            echo "| 项 | 值 |"
-            echo "| --- | --- |"
-            echo "| 上游最新提交 | \`${UPSTREAM_SHORT}\` |"
-            echo "| 上游提交时间 | ${UPSTREAM_DATE} |"
-            echo "| 本次是否合并 | ${UPDATED} |"
-            echo "| 编译基点 | \`$(git rev-parse --short HEAD)\` |"
-            echo ""
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Push merged state back to fork
-        id: push
-        if: steps.sync.outputs.updated == 'true'
-        run: |
-          set -euo pipefail
-
-          for attempt in 1 2 3; do
-            if git push origin HEAD:master; then
-              echo "✅ 已推回 fork，master = $(git rev-parse --short HEAD)"
-              echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-            echo "::warning::第 ${attempt} 次推送失败，拉取远端 master 后重试"
-            git fetch origin master
-            git merge --no-edit origin/master
-          done
-
-          echo "::error::连续 3 次推送 fork 失败，请检查仓库 Settings → Actions → General → Workflow permissions 是否为 Read and write"
-          exit 1
 
   build:
-    name: Build ${{ matrix.target }}
-    needs: [prepare, sync]
-    if: needs.prepare.outputs.skip != 'true'
+    needs: check
+    if: needs.check.outputs.build == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 360
-    strategy:
-      fail-fast: false
-      matrix:
-        target:
-          - an7581
+    env:
+      CCACHE_COMPILERCHECK: content
+      CCACHE_SLOPPINESS: file_macro,locale,time_macros
+      CCACHE_MAXSIZE: 4G
 
     steps:
-      # 关键：编译 sync 产出的合并后提交，而不是触发时的工作流版本
-      #
-      # ⚠️ fetch-depth 必须是 0（或至少在缓存步骤前 git fetch --unshallow）：
-      #    klever1988/cachewrtbuild 的缓存键取自
-      #      git log --pretty=tformat:"%h" -n1 tools toolchain
-      #    浅克隆只有 1 个提交、无法沿路径回溯，这条命令会直接返回 HEAD 短哈希。
-      #    上游几乎每天都有提交 ⇒ HEAD 天天变 ⇒ key 天天变 ⇒ 工具链缓存必 miss，
-      #    每次都要重新编译 toolchain（实测约 33 分钟）。
-      #    拉完整历史后，key 才会固定在「最后一次真正改动 tools/toolchain 的提交」，
-      #    日常只改 configs/ 或打版本 tag 时都能稳定命中缓存。
-      - name: Checkout merged source
-        uses: actions/checkout@v6
-        with:
-          ref: ${{ needs.sync.outputs.sha }}
-          fetch-depth: 0
+      - name: Checkout config repo
+        uses: actions/checkout@v4
 
-      - name: Free build space
+      - name: Free disk space
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost
           sudo apt-get clean
+          df -h
 
       - name: Install build dependencies
         env:
@@ -254,68 +96,60 @@ jobs:
             qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo \
             uglifyjs unzip wget xmlto xxd zlib1g-dev zstd
 
-      - name: Cache downloads
+      - name: Clone upstream pbs05/ponwrt (master)
+        id: upstream
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          git clone --depth=1 -b master https://github.com/pbs05/ponwrt.git ponwrt
+          SHA=$(git -C ponwrt rev-parse --short=7 HEAD)
+          SHA_FULL=$(git -C ponwrt rev-parse HEAD)
+          DATE=$(TZ='Asia/Shanghai' date +'%Y%m%d')
+          TAG="${INPUT_TAG:-$DATE}"
+          UPSTREAM_DATE=$(git -C ponwrt log -1 --format=%cI)
+          printf '%s\n' "$TAG" > ponwrt/version
+          echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+          echo "date=${DATE}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          {
+            echo "- Source: \`pbs05/ponwrt@master\` (\`${SHA}\`)"
+            echo "- Upstream commit: ${SHA_FULL}"
+            echo "- Upstream date: ${UPSTREAM_DATE}"
+            echo "- Config: \`configs/an7581.config\`"
+            echo "- Version: \`${TAG}\`"
+            echo ""
+            echo "## 上游更新内容"
+            echo "- \`pbs05/ponwrt@master\` 最新提交 \`${SHA}\`"
+          } > "${RUNNER_TEMP}/notes.md"
+
+      - name: Restore ccache & dl cache
         uses: actions/cache@v4
         with:
-          path: dl
-          key: ponwrt-dl-${{ matrix.target }}-${{ hashFiles('feeds.conf.default', 'configs/*.config') }}
+          path: |
+            ponwrt/.ccache
+            ponwrt/dl
+          key: ponwrt-ccache-${{ hashFiles('configs/**') }}-${{ github.run_id }}
           restore-keys: |
-            ponwrt-dl-${{ matrix.target }}-
+            ponwrt-ccache-${{ hashFiles('configs/**') }}-
+            ponwrt-ccache-
 
-      # 缓存 toolchain，让后续的编译跳过交叉工具链的重复构建。
-      # ccache 本身不开（config 里 CONFIG_CCACHE 是 not set），只缓存 staging_dir。
-      - name: Cache toolchain
-        uses: klever1988/cachewrtbuild@main
-        with:
-          ccache: 'false'
-          clean: 'false'
-          mixkey: ${{ matrix.target }}
-          prefix: ''
-
-      - name: Install feeds
-        run: |
-          ./scripts/feeds update -a
-          ./scripts/feeds install -a
-
-      - name: Load repository signing key
+      - name: Configure an7581
+        working-directory: ponwrt
         env:
-          PONWRT_APK_PRIVATE_KEY: ${{ secrets.PONWRT_APK_PRIVATE_KEY }}
-        run: |
-          if [ -n "$PONWRT_APK_PRIVATE_KEY" ]; then
-            umask 077
-            printf '%s\n' "$PONWRT_APK_PRIVATE_KEY" > private-key.pem
-            openssl ec -in private-key.pem -pubout -out public-key.pem
-          fi
-
-      - name: Configure ${{ matrix.target }}
-        env:
-          BUILD_VERSION: ${{ needs.prepare.outputs.tag }}
-          UPSTREAM_SHORT: ${{ needs.sync.outputs.upstream_short }}
+          BUILD_VERSION: ${{ steps.upstream.outputs.tag }}
+          UPSTREAM_SHORT: ${{ steps.upstream.outputs.sha }}
           IPTV_MODE: ${{ inputs.iptv || 'keep' }}
         run: |
           set -euo pipefail
 
-          # scripts/getver.sh 的 try_version 优先于 try_git：在仓库根写一个 version 文件，
-          # 就能把浅克隆下算错的 REVISION（形如 r0-863a3b9）换成本次构建的版本号
-          printf '%s\n' "$BUILD_VERSION" > version
-
-          # 合并基础配置 + release 开关，再追加版本信息覆盖。
-          #
-          # ⚠️ CONFIG_IMAGEOPT=y 不能少：VERSIONOPT 的定义是
-          #      menuconfig VERSIONOPT
-          #          bool "Version configuration options" if IMAGEOPT
-          #    而 IMAGEOPT 由 scripts/package-metadata.pl 现场生成、**默认 n**
-          #    ⇒ IMAGEOPT 不打开时 VERSIONOPT 不可见，CONFIG_VERSIONOPT=y 会被
-          #      defconfig 静默丢弃，固件退回 "PonWrt SNAPSHOT r0-xxxxxxx"。
-          #
-          # ⚠️ VERSION_DIST / VERSION_FILENAMES 必须显式给值，否则继承 Kconfig 默认：
-          #      VERSION_DIST      默认 ImmortalWrt（而 version.mk 的回退值是 PonWrt
-          #                        ⇒ 不写反而会把发行版名从 PonWrt 改成 ImmortalWrt）
-          #      VERSION_FILENAMES 默认 y（会被 include/image.mk 塞进固件文件名）
+          # scripts/getver.sh 的 try_version 优先于 try_git：version 文件已写入构建版本号。
+          # IMAGEOPT 是 VERSIONOPT 的前置条件；VERSION_DIST 显式指定避免回退成 ImmortalWrt。
           {
             ./scripts/kconfig.pl + \
-              "configs/${{ matrix.target }}.config" \
-              configs/release.config
+              ../configs/an7581.config \
+              ../configs/release.config
             printf '%s\n' \
               'CONFIG_IMAGEOPT=y' \
               'CONFIG_VERSIONOPT=y' \
@@ -323,11 +157,11 @@ jobs:
               "CONFIG_VERSION_NUMBER=\"$BUILD_VERSION\"" \
               "CONFIG_VERSION_CODE=\"$UPSTREAM_SHORT\"" \
               'CONFIG_VERSION_FILENAMES=n' \
-              'CONFIG_VERSION_CODE_FILENAMES=n'
+              'CONFIG_VERSION_CODE_FILENAMES=n' \
+              'CONFIG_DEVEL=y' \
+              'CONFIG_CCACHE=y'
           } > .config
 
-          # IPTV 开关：keep 沿用配置文件原值；enable/disable 显式覆盖。
-          # 只动 CONFIG_PACKAGE_* 行，CONFIG_MODULE_DEFAULT_* 是 feeds 默认值，不碰。
           case "$IPTV_MODE" in
             enable)
               sed -i -e '/^CONFIG_PACKAGE_luci-app-iptv=/d' \
@@ -356,15 +190,6 @@ jobs:
 
           make defconfig
 
-          echo "===== defconfig 后 IPTV 状态 ====="
-          grep -E '^CONFIG_PACKAGE_luci-(app-iptv|i18n-iptv-zh-cn)' .config || echo "  (两项均未启用)"
-          echo
-          echo "===== defconfig 后 .config 中的相关项 ====="
-          grep -E 'IMAGEOPT|VERSION' .config | sort || true
-          echo
-
-          # 逐项确认注入生效。少任何一项都立刻失败并说清是哪一项，
-          # 不让 6 小时编译白跑（2026-10-10 就是在这里无声退出的）
           rc=0
           require() {
             if grep -qE "$1" .config; then
@@ -374,69 +199,61 @@ jobs:
               rc=1
             fi
           }
-
           require '^CONFIG_IMAGEOPT=y$'                         'IMAGEOPT=y'
           require '^CONFIG_VERSIONOPT=y$'                       'VERSIONOPT=y'
           require "^CONFIG_VERSION_DIST=\"PonWrt\"$"            'VERSION_DIST="PonWrt"'
           require "^CONFIG_VERSION_NUMBER=\"$BUILD_VERSION\"$"  "VERSION_NUMBER=\"$BUILD_VERSION\""
           require "^CONFIG_VERSION_CODE=\"$UPSTREAM_SHORT\"$"   "VERSION_CODE=\"$UPSTREAM_SHORT\""
           require '^# CONFIG_VERSION_FILENAMES is not set$'     'VERSION_FILENAMES 已关闭'
-
           if [ "$rc" -ne 0 ]; then
             echo "::error::版本注入未全部生效，固件会退回 SNAPSHOT —— 见上方 ❌ 项"
             exit 1
           fi
 
       - name: Download sources
+        working-directory: ponwrt
         run: make download -j"$(nproc)"
 
-      - name: Build ${{ matrix.target }}
+      - name: Build an7581
+        working-directory: ponwrt
         run: |
-          # 🔴 2026-12-04 血案：`rc=$?` 拿到的是 tee 的退出码（永远是 0），
-          #    make 的失败被吞掉 ⇒ V=s 重试从未执行 ⇒ 0 个 .itb 却一路走到
-          #    Collect 步骤才报错，白等 6 小时。
-          #    bash 管道中第一个命令的退出码必须取 PIPESTATUS[0]，且紧跟管道捕获。
           set +e
+          CCACHE_DIR="$PWD/.ccache" ccache -z || true
           echo "===== 编译前磁盘空间 ====="
           df -h . | tail -1
           make -j"$(nproc)" 2>&1 | tee build.log
           rc=${PIPESTATUS[0]}
           if [ "$rc" -ne 0 ]; then
-            echo "::warning::并行编译失败（make rc=$rc），改用单线程详细模式重试（V=s 会打印真实报错）"
-
-            # 2026-12-04 的失败只有一行「ERROR: package/base-files failed to build」，
-            # 没有任何命令细节。先从日志里揪出失败包，单独 V=s 重编一次，
-            # 这样即使随后全量重试成功，也能在日志里看到真正的命令报错。
+            echo "::warning::并行编译失败（make rc=$rc），改用单线程详细模式重试"
             FAILED_PKG="$(grep -oE 'ERROR: package/[^ ]+ failed to build' build.log \
                           | head -1 | sed -E 's#^ERROR: (package/[^ ]+) failed to build$#\1#')"
             if [ -n "$FAILED_PKG" ]; then
               echo "===== 单独诊断失败包 $FAILED_PKG（V=s） ====="
               make -j1 V=s "${FAILED_PKG}/compile" 2>&1 | tee -a build.log || true
-              echo "===== 单独诊断结束，开始全量单线程重试 ====="
             fi
-
             make -j1 V=s 2>&1 | tee -a build.log
             rc=${PIPESTATUS[0]}
           fi
           set -e
+          echo "===== ccache 命中率统计 ====="
+          CCACHE_DIR="$PWD/.ccache" ccache -s || true
           exit "$rc"
 
-      # 编译失败时把详细日志留下来，避免下次只能看到「ERROR: package/xxx failed to build」
       - name: Upload build log on failure
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: ponwrt-build-log-${{ matrix.target }}
+          name: ponwrt-build-log-an7581
           path: |
-            build.log
-            logs/
+            ponwrt/build.log
+            ponwrt/logs/
           if-no-files-found: warn
           retention-days: 7
 
-      # 编译完就核对一次产物里的版本串，避免刷完才发现还是 SNAPSHOT
       - name: Verify embedded version
+        working-directory: ponwrt
         env:
-          BUILD_VERSION: ${{ needs.prepare.outputs.tag }}
+          BUILD_VERSION: ${{ steps.upstream.outputs.tag }}
         run: |
           set -euo pipefail
           f="$(find bin -name 'version.buildinfo' -type f 2>/dev/null | head -1)"
@@ -444,150 +261,61 @@ jobs:
             echo "::warning::未找到 version.buildinfo，跳过产物版本校验"
             exit 0
           fi
-          echo "===== $f ====="
           cat "$f"
           grep -q "$BUILD_VERSION" "$f" || {
             echo "::error::产物里的版本号未包含 $BUILD_VERSION"
             exit 1
           }
 
-      # 不再打 tar 包：原来 release 只挂一个 ~330MB 的压缩包，
-      # 想刷某个型号得整包下载再解压挑文件；现在把 .itb 平铺送进 release
-      # 并加上版本号前缀 —— 固件文件名本身不含版本（VERSION_FILENAMES=n），
-      # 不带前缀的话各 release 里的资产会完全同名，下载后分不清是哪天编译的
-      - name: Collect ${{ matrix.target }} images
+      - name: Collect artifacts
+        working-directory: ponwrt
         env:
-          BUILD_VERSION: ${{ needs.prepare.outputs.tag }}
+          BUILD_VERSION: ${{ steps.upstream.outputs.tag }}
         run: |
           set -euo pipefail
-
-          # tag 理论上可能含 / 或空格，做成文件名前缀前先规整掉
           PREFIX="$(printf '%s' "$BUILD_VERSION" | tr '/ ' '__')"
-          echo "文件前缀 = ${PREFIX}-"
-
           mkdir -p release
           count=0
-          for f in bin/targets/airoha/${{ matrix.target }}/*.itb; do
+          for f in bin/targets/airoha/an7581/*.itb; do
             [ -e "$f" ] || continue
             cp "$f" "release/${PREFIX}-$(basename "$f")"
             count=$((count + 1))
           done
-
           echo "===== 收集到 ${count} 个 .itb ====="
-          ls -lh release/
           if [ "$count" -eq 0 ]; then
-            echo "::error::bin/targets/airoha/${{ matrix.target }}/ 下没有 .itb 产物"
+            echo "::error::bin/targets/airoha/an7581/ 下没有 .itb 产物"
             exit 1
           fi
-
-          # 把本次实际生效的完整配置随 release 发布，便于复现/对比
           cp .config "release/${PREFIX}-build.config"
+          (cd release && sha256sum *.itb *.config > sha256sums)
+          ls -lh release/
 
-      - name: Upload ${{ matrix.target }}
-        uses: actions/upload-artifact@v4
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
         with:
-          name: ponwrt-${{ matrix.target }}
-          path: |
-            release/*.itb
-            release/*.config
-          if-no-files-found: error
-          retention-days: 7
+          tag_name: ${{ steps.upstream.outputs.tag }}
+          name: "PonWrt ${{ steps.upstream.outputs.tag }}"
+          body_path: ${{ runner.temp }}/notes.md
+          prerelease: ${{ github.event_name == 'schedule' || inputs.prerelease }}
+          files: ponwrt/release/*
 
-  release:
-    name: Create release
-    needs: [prepare, sync, build]
-    if: needs.prepare.outputs.skip != 'true'
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-      actions: write   # Cleanup old releases and runs 需要删 workflow 运行记录
-
-    steps:
-      - name: Download firmware images
-        uses: actions/download-artifact@v4
-        with:
-          pattern: ponwrt-*
-          path: release
-          merge-multiple: true
-
-      - name: Create checksums
-        working-directory: release
-        run: |
-          set -euo pipefail
-          echo "===== 待发布的固件 ====="
-          ls -lh
-          sha256sum *.itb > sha256sums
-          echo "===== sha256sums ====="
-          cat sha256sums
-
-      - name: Create GitHub release
+      - name: Prune old releases (keep latest 5)
         env:
-          GH_TOKEN: ${{ secrets.PAT || github.token }}
-          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
-          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
-          # tag 指向合并后的提交（已推回 fork，一定真实存在）
-          BUILD_SHA: ${{ needs.sync.outputs.sha }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          KEEP: '5'
         run: |
-          set -euo pipefail
-          args=(
-            "$RELEASE_TAG"
-            release/*.itb
-            release/*.config
-            release/sha256sums
-            --repo "$GITHUB_REPOSITORY"
-            --target "$BUILD_SHA"
-            --title "PonWrt $RELEASE_TAG"
-            --generate-notes
-          )
-          if [ "$PRERELEASE" = true ]; then
-            args+=(--prerelease)
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/releases" \
+            | jq -s 'add | sort_by(.published_at) | reverse' \
+            > "${RUNNER_TEMP}/releases.json"
+          COUNT=$(jq 'length' "${RUNNER_TEMP}/releases.json")
+          echo "releases=${COUNT} keep=${KEEP}"
+          if [ "${COUNT}" -le "${KEEP}" ]; then
+            echo "Nothing to prune"
+            exit 0
           fi
-          if ! gh release create "${args[@]}"; then
-            echo "::error::创建 release 失败。403/Resource not accessible by integration = token 没有仓库写权限。"
-            echo "::error::请到仓库 Settings → Actions → General → Workflow permissions 选 Read and write；"
-            echo "::error::或新建 Secrets → PAT（classic PAT，勾 repo + workflow），本工作流会自动优先使用它。"
-            exit 1
-          fi
-
-      # 溯源信息只能追加（gh 不允许 --generate-notes 与 --notes 同时用）
-      - name: Append build provenance to release notes
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ secrets.PAT || github.token }}
-          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
-          UPSTREAM_SHORT: ${{ needs.sync.outputs.upstream_short }}
-          UPSTREAM_DATE: ${{ needs.sync.outputs.upstream_date }}
-          BUILD_SHA: ${{ needs.sync.outputs.sha }}
-        run: |
-          set -euo pipefail
-          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
-            --json body -q .body > /tmp/body.md || true
-          {
-            cat /tmp/body.md
-            echo ""
-            echo "---"
-            echo ""
-            echo "**构建溯源**"
-            echo ""
-            echo "| 项 | 值 |"
-            echo "| --- | --- |"
-            echo "| 上游 | \`pbs05/ponwrt@${UPSTREAM_SHORT}\` |"
-            echo "| 上游提交时间 | ${UPSTREAM_DATE} |"
-            echo "| 本仓库编译提交 | \`${BUILD_SHA}\` |"
-            echo "| 工作流 | \`an7581.yml\` |"
-          } > /tmp/newbody.md
-          gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
-            --notes-file /tmp/newbody.md
-
-      # 保留最近 10 个 release（含 tag），清理 10 天前的 workflow 运行记录，
-      # 避免仓库发布历史无限膨胀。失败不影响本次发布。
-      - name: Cleanup old releases and runs
-        continue-on-error: true
-        uses: ophub/delete-releases-workflows@main
-        with:
-          delete_releases: true
-          releases_keep_latest: 10
-          delete_tags: true
-          delete_workflows: true
-          workflows_keep_day: 10
-          gh_token: ${{ secrets.PAT || github.token }}
+          jq -r --argjson keep "${KEEP}" '.[$keep:][] | "\(.id)\t\(.tag_name)"' "${RUNNER_TEMP}/releases.json" \
+          | while IFS=$'\t' read -r id tag; do
+              echo "Deleting release ${tag} (id=${id})"
+              gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/${id}"
+              gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/tags/${tag}" || true
+            done
