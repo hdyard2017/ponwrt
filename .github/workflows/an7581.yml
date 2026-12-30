@@ -50,7 +50,8 @@ jobs:
             exit 0
           fi
           REMOTE=$(gh api repos/pbs05/ponwrt/commits/master --jq '.sha[0:7]')
-          LAST_BODY=$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq '.body // ""')
+          # 本仓库 release 均为 prerelease，/releases/latest 会 404，故取列表第一条
+          LAST_BODY=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=1" --jq '.[0].body // ""')
           PREV=$(printf '%s\n' "$LAST_BODY" | sed -n 's/^- Source: `pbs05\/ponwrt@master` (`\([0-9a-f]*\)`).*/\1/p' | head -1)
           echo "upstream=${REMOTE} latest_release=${PREV}"
           if [ -n "$PREV" ] && [ "$REMOTE" = "$PREV" ]; then
