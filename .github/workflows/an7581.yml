@@ -105,6 +105,8 @@ jobs:
         run: |
           set -euo pipefail
           git clone --depth=1 -b master https://github.com/pbs05/ponwrt.git ponwrt
+          # Inject ported fwupdate package (single-slot online upgrade, no A/B)
+          cp -r ../package/utils/fwupdate ponwrt/package/utils/fwupdate
           SHA=$(git -C ponwrt rev-parse --short=7 HEAD)
           SHA_FULL=$(git -C ponwrt rev-parse HEAD)
           DATE=$(TZ='Asia/Shanghai' date +'%Y%m%d')
