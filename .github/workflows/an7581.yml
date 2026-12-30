@@ -130,12 +130,13 @@ jobs:
       - name: Install feeds
         working-directory: ponwrt
         run: |
-          ./scripts/feeds update -a
           # immortalwrt/packages 3a9f8b5 (2026-12-20) removed lang/rust/rust-package.mk,
           # but pbs05/openwrt-pon-userspace still includes it for airoha-ponctl/daemons.
-          # Pin packages to the last commit before the removal and rebuild its index.
-          git -C feeds/packages checkout 54a8cd9fc5496dc330ee8c080c486e6cb498d229
-          ./scripts/feeds update -i packages
+          # Pin packages via feeds.conf '^commit' syntax so scripts/feeds uses
+          # init_commit (shallow fetch of that exact commit) and skips updating it.
+          sed -i 's|^src-git packages \(https://github.com/immortalwrt/packages.git\)$|src-git packages \1^54a8cd9fc5496dc330ee8c080c486e6cb498d229|' feeds.conf.default
+          grep '^src-git packages' feeds.conf.default
+          ./scripts/feeds update -a
           ./scripts/feeds install -a
           test -f feeds/packages/lang/rust/rust-package.mk || {
             echo "::error::rust-package.mk missing; pon_userspace packages cannot build"
