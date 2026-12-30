@@ -127,6 +127,12 @@ jobs:
             echo "- \`pbs05/ponwrt@master\` 最新提交 \`${SHA}\`"
           } > "${RUNNER_TEMP}/notes.md"
 
+      - name: Install feeds
+        working-directory: ponwrt
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
       - name: Restore ccache & dl cache
         uses: actions/cache@v4
         with:
@@ -208,6 +214,8 @@ jobs:
           require "^CONFIG_VERSION_NUMBER=\"$BUILD_VERSION\"$"  "VERSION_NUMBER=\"$BUILD_VERSION\""
           require "^CONFIG_VERSION_CODE=\"$UPSTREAM_SHORT\"$"   "VERSION_CODE=\"$UPSTREAM_SHORT\""
           require '^# CONFIG_VERSION_FILENAMES is not set$'     'VERSION_FILENAMES 已关闭'
+          require '^CONFIG_PACKAGE_airoha-ponctl=y$'            'feeds: airoha-ponctl'
+          require '^CONFIG_PACKAGE_fwupdate=y$'                 'feeds: fwupdate'
           if [ "$rc" -ne 0 ]; then
             echo "::error::版本注入未全部生效，固件会退回 SNAPSHOT —— 见上方 ❌ 项"
             exit 1
